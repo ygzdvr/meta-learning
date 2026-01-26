@@ -157,31 +157,103 @@ class Trainer:
 
     def eval(self):
         print("Evaluating")
-        it = 0
         self.model.eval()
-        with torch.no_grad():
-            loss_num_context = [3, 5, 10]
-            if self.config.min_num_context == 0:
-                loss_num_context = [0] + loss_num_context
-            losses_dict = dict(zip(loss_num_context, [[] for _ in loss_num_context]))
 
-            val_losses = []
-            for batch in self.val_dataloader:
+        # Determine context sizes to evaluate
+        loss_num_context = [3, 5, 10]
+        if self.config.min_num_context == 0:
+            loss_num_context = [0] + loss_num_context
+        # Filter context sizes to respect max_num_context
+        loss_num_context = [n for n in loss_num_context if n <= self.config.max_num_context]
+
+        # Check if val_dataloader is a dict (multi-split)
+        is_multi_split = isinstance(self.val_dataloader, dict)
+
+        if is_multi_split:
+            all_results = {}
+            clean_nll = None  # For best checkpoint selection
+
+            for split_name, split_loader in self.val_dataloader.items():
+                split_results = self._eval_single_split(split_loader, loss_num_context, split_name)
+                all_results[split_name] = split_results
+
+                # Use clean validation NLL for checkpoint selection
+                if split_name == "clean":
+                    clean_nll = split_results.get("mean_nll", split_results.get("val_loss", np.inf))
+
+            # Return clean NLL for checkpoint selection
+            # Flatten results for backward compatibility
+            flat_losses = {}
+            for split_name, split_results in all_results.items():
+                for key, value in split_results.get("losses_by_context", {}).items():
+                    flat_losses[f"{split_name}_ctx{key}"] = value
+
+            return flat_losses, clean_nll if clean_nll is not None else np.inf
+        else:
+            # Original single-split evaluation
+            split_results = self._eval_single_split(self.val_dataloader, loss_num_context, None)
+            return split_results.get("losses_by_context", {}), split_results.get("val_loss", np.inf)
+
+    def _eval_single_split(self, dataloader, loss_num_context, split_name=None):
+        """Evaluate on a single data split."""
+        losses_dict = {n: [] for n in loss_num_context}
+        nll_dict = {n: [] for n in loss_num_context}
+        kl_dict = {n: [] for n in loss_num_context}
+        val_losses = []
+        rho_values = []
+
+        with torch.no_grad():
+            it = 0
+            for batch in dataloader:
                 for num_context in loss_num_context:
                     results = self.run_batch_eval(batch, num_context=num_context)
                     loss = results["loss"]
-                    val_results = self.run_batch_train(batch)
-                    val_loss = val_results["loss"]
+                    nll = results["negative_ll"]
+                    kl = results["kl"]
                     losses_dict[num_context].append(loss.to("cpu").item())
-                    val_losses.append(val_loss.to("cpu").item())
+                    nll_dict[num_context].append(nll.to("cpu").item())
+                    kl_dict[num_context].append(kl.to("cpu").item())
+
+                    # Collect rho values if credibility is enabled
+                    if self.model.last_rho is not None:
+                        rho_values.append(self.model.last_rho.detach().cpu())
+
+                val_results = self.run_batch_train(batch)
+                val_losses.append(val_results["loss"].to("cpu").item())
 
                 it += 1
                 if it > MAX_EVAL_IT:
                     break
-            losses_dict = {k: np.mean(v) for k, v in losses_dict.items()}
-            val_loss = np.mean(val_losses)
 
-        return losses_dict, val_loss
+        # Aggregate results
+        losses_by_context = {k: np.mean(v) for k, v in losses_dict.items()}
+        nll_by_context = {k: np.mean(v) for k, v in nll_dict.items()}
+        kl_by_context = {k: np.mean(v) for k, v in kl_dict.items()}
+        val_loss = np.mean(val_losses)
+        mean_nll = np.mean([np.mean(v) for v in nll_dict.values()])
+
+        # Log to wandb
+        prefix = f"val/{split_name}/" if split_name else "val/"
+
+        for n in loss_num_context:
+            wandb.log({f"{prefix}nll_ctx{n}": nll_by_context[n]})
+            wandb.log({f"{prefix}loss_ctx{n}": losses_by_context[n]})
+            wandb.log({f"{prefix}kl_ctx{n}": kl_by_context[n]})
+
+        # Log credibility metrics if available
+        if rho_values:
+            all_rho = torch.cat(rho_values, dim=0).flatten().numpy()
+            wandb.log({f"{prefix}rho_mean": np.mean(all_rho)})
+            wandb.log({f"{prefix}rho_std": np.std(all_rho)})
+            wandb.log({f"{prefix}rho_hist": wandb.Histogram(all_rho)})
+
+        return {
+            "losses_by_context": losses_by_context,
+            "nll_by_context": nll_by_context,
+            "kl_by_context": kl_by_context,
+            "val_loss": val_loss,
+            "mean_nll": mean_nll,
+        }
 
 
 def get_device():
@@ -194,6 +266,28 @@ def get_device():
     return device
 
 
+def get_model_type(config):
+    """Determine model type based on config for run naming."""
+    if not getattr(config, "use_knowledge", False):
+        return "NP"
+    elif getattr(config, "use_credibility", False):
+        return "CREDINP"
+    else:
+        return "INP"
+
+
+def get_run_name(config):
+    """Generate a deterministic run name based on config."""
+    model_type = get_model_type(config)
+    p_corrupt = getattr(config, "p_corrupt_train", 0.0)
+    seed = config.seed
+
+    if config.dataset == "corrupted-sinusoids":
+        return f"{config.dataset}_{model_type}_pcTrain{p_corrupt}_seed{seed}"
+    else:
+        return f"{config.dataset}_{model_type}_seed{seed}"
+
+
 def meta_train(trial, config, run_name_prefix="run"):
     device = get_device()
     config.device = device
@@ -202,17 +296,23 @@ def meta_train(trial, config, run_name_prefix="run"):
     save_dir = f"./saves/{config.project_name}"
     os.makedirs(save_dir, exist_ok=True)
 
-    save_no = len(os.listdir(save_dir))
+    # Generate deterministic run name if prefix is "auto" or for corrupted-sinusoids
+    if run_name_prefix == "auto" or config.dataset == "corrupted-sinusoids":
+        run_name = get_run_name(config)
+    else:
+        run_name = run_name_prefix
+
+    # Find next available save number
     save_no = [
         int(x.split("_")[-1])
         for x in os.listdir(save_dir)
-        if x.startswith(run_name_prefix)
+        if x.startswith(run_name) and x.split("_")[-1].isdigit()
     ]
     if len(save_no) > 0:
         save_no = max(save_no) + 1
     else:
         save_no = 0
-    save_dir = f"{save_dir}/{run_name_prefix}_{save_no}"
+    save_dir = f"{save_dir}/{run_name}_{save_no}"
     os.makedirs(save_dir, exist_ok=True)
 
     trainer = Trainer(config=config, save_dir=save_dir)
@@ -224,7 +324,7 @@ def meta_train(trial, config, run_name_prefix="run"):
 
     wandb.init(
         project=config.project_name,
-        name=f"{run_name_prefix}_{save_no}",
+        name=f"{run_name}_{save_no}",
         config=vars(config),
     )
     best_eval_loss = trainer.train()

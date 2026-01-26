@@ -231,6 +231,46 @@ def main():
         "--run-name-suffix", type=str, help="Run name suffix", default="tuned"
     )
 
+    # Credibility gating
+    parser.add_argument(
+        "--use-credibility",
+        action="store_true",
+        help="Enable credibility gating mechanism",
+        default=False,
+    )
+
+    # Corrupted sinusoids dataset parameters
+    parser.add_argument(
+        "--p-corrupt-train",
+        type=float,
+        help="Probability of knowledge corruption during training",
+        default=0.0,
+    )
+    parser.add_argument(
+        "--p-corrupt-val-clean",
+        type=float,
+        help="Probability of knowledge corruption for clean validation split",
+        default=0.0,
+    )
+    parser.add_argument(
+        "--p-corrupt-val-corrupt",
+        type=float,
+        help="Probability of knowledge corruption for corrupt validation split",
+        default=1.0,
+    )
+    parser.add_argument(
+        "--train-size",
+        type=int,
+        help="Size of training dataset for corrupted sinusoids",
+        default=10000,
+    )
+    parser.add_argument(
+        "--val-size",
+        type=int,
+        help="Size of validation dataset for corrupted sinusoids",
+        default=2000,
+    )
+
     # Add other arguments as needed
 
     args = parser.parse_args()

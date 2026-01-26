@@ -20,6 +20,7 @@ class INP(nn.Module):
         self.x_encoder = XEncoder(config)
         self.train_num_z_samples = config.train_num_z_samples
         self.test_num_z_samples = config.test_num_z_samples
+        self.last_rho = None
 
     def forward(self, x_context, y_context, x_target, y_target, knowledge=None):
         x_context = self.x_encoder(x_context)  # [bs, num_context, x_transf_dim]
@@ -77,7 +78,13 @@ class INP(nn.Module):
         """
         Infer the latent distribution given the global representation
         """
-        q_z_stats = self.latent_encoder(R, knowledge, n)
+        out = self.latent_encoder(R, knowledge, n)
+        if isinstance(out, tuple):
+            q_z_stats, rho = out
+            self.last_rho = rho
+        else:
+            q_z_stats = out
+            self.last_rho = None
         q_z_loc, q_z_scale = q_z_stats.split(self.config.hidden_dim, dim=-1)
         q_z_scale = 0.01 + 0.99 * F.softplus(q_z_scale)
         q_zCc = MultivariateNormalDiag(q_z_loc, q_z_scale)

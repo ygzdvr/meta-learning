@@ -8,6 +8,7 @@ from dataset.dataset import (
     SetKnowledgeTrendingSinusoids,
     SetKnowledgeTrendingSinusoidsDistShift,
     Temperatures,
+    CorruptedSinusoids,
 )
 
 
@@ -84,20 +85,68 @@ def collate_fn(batch, kwargs, collate_knowledge=True):
     return (x_context, y_context), (x_target, y_target), knowledge, extras
 
 
-def get_dataloader(dataset, config):
-    if config.dataset in [
-        "set-trending-sinusoids",
-        "set-trending-sinusoids-dist-shift",
-    ]:
-        collate_knowledge = True
+def collate_fn_corrupted(batch, kwargs):
+    """Collate function for CorruptedSinusoids dataset."""
+    num_context_ls = list(range(kwargs["min_num_context"], kwargs["max_num_context"] + 1))
+    num_context = np.random.choice(num_context_ls)
+
+    x, y, knowledge, ids = zip(*batch)
+    num_samples = x[0].shape[0]
+    x_size = x[0].shape[1]
+    y_size = y[0].shape[1]
+    batch_size = len(x)
+    x = torch.stack(x)
+    y = torch.stack(y)
+    knowledge = torch.stack(knowledge)  # [B, 1, 1]
+
+    x_context = torch.zeros(batch_size, num_context, x_size)
+    y_context = torch.zeros(batch_size, num_context, y_size)
+    x_target = torch.zeros(batch_size, num_samples, x_size)
+    y_target = torch.zeros(batch_size, num_samples, y_size)
+    context_idx = torch.zeros(batch_size, num_context, 1).long()
+
+    for i, (x_i, y_i) in enumerate(zip(x, y)):
+        # Random subsample for context (uniform sampling, no replacement)
+        if num_context > 0:
+            sample_context = np.random.choice(x_i.shape[0], num_context, replace=False)
+        else:
+            sample_context = np.array([], dtype=int)
+
+        x_target[i, :, :] = x_i
+        y_target[i, :, :] = y_i
+
+        if num_context > 0:
+            x_context[i, :, :] = x_target[i, sample_context, :]
+            y_context[i, :, :] = y_target[i, sample_context, :]
+            context_idx[i, :, :] = torch.tensor(sample_context).unsqueeze(-1)
+
+    extras = {"x": x, "y": y, "context_idx": context_idx, "ids": ids}
+
+    return (x_context, y_context), (x_target, y_target), knowledge, extras
+
+
+def get_dataloader(dataset, config, shuffle=True):
+    if config.dataset == "corrupted-sinusoids":
+        data_loader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=config.batch_size,
+            shuffle=shuffle,
+            collate_fn=lambda batch: collate_fn_corrupted(batch, config.__dict__),
+        )
     else:
-        collate_knowledge = False
-    data_loader = torch.utils.data.DataLoader(
-        dataset,
-        batch_size=config.batch_size,
-        shuffle=True,
-        collate_fn=lambda batch: collate_fn(batch, config.__dict__, collate_knowledge),
-    )
+        if config.dataset in [
+            "set-trending-sinusoids",
+            "set-trending-sinusoids-dist-shift",
+        ]:
+            collate_knowledge = True
+        else:
+            collate_knowledge = False
+        data_loader = torch.utils.data.DataLoader(
+            dataset,
+            batch_size=config.batch_size,
+            shuffle=shuffle,
+            collate_fn=lambda batch: collate_fn(batch, config.__dict__, collate_knowledge),
+        )
     return data_loader
 
 
@@ -132,6 +181,65 @@ def setup_dataloaders(config):
         )
         val_dataset = Temperatures(split="val", knowledge_type=config.knowledge_type)
         test_dataset = Temperatures(split="test", knowledge_type=config.knowledge_type)
+
+    elif config.dataset == "corrupted-sinusoids":
+        # Get corruption probabilities from config
+        p_corrupt_train = getattr(config, "p_corrupt_train", 0.0)
+        p_corrupt_val_clean = getattr(config, "p_corrupt_val_clean", 0.0)
+        p_corrupt_val_corrupt = getattr(config, "p_corrupt_val_corrupt", 1.0)
+        train_size = getattr(config, "train_size", 10000)
+        val_size = getattr(config, "val_size", 2000)
+
+        train_dataset = CorruptedSinusoids(
+            split="train",
+            num_targets=config.num_targets,
+            noise_std=config.noise,
+            p_corrupt=p_corrupt_train,
+            seed=config.seed,
+            size=train_size,
+        )
+        val_clean_dataset = CorruptedSinusoids(
+            split="val_clean",
+            num_targets=config.num_targets,
+            noise_std=config.noise,
+            p_corrupt=p_corrupt_val_clean,
+            seed=config.seed,
+            size=val_size,
+        )
+        val_corrupt_dataset = CorruptedSinusoids(
+            split="val_corrupt",
+            num_targets=config.num_targets,
+            noise_std=config.noise,
+            p_corrupt=p_corrupt_val_corrupt,
+            seed=config.seed,
+            size=val_size,
+        )
+        test_dataset = CorruptedSinusoids(
+            split="test",
+            num_targets=config.num_targets,
+            noise_std=config.noise,
+            p_corrupt=0.0,  # Test on clean data
+            seed=config.seed,
+            size=val_size,
+        )
+
+        extras["knowledge_input_dim"] = train_dataset.knowledge_input_dim
+
+        assert config.input_dim == train_dataset.dim_x
+        assert config.output_dim == train_dataset.dim_y
+
+        train_dataloader = get_dataloader(train_dataset, config)
+        val_clean_dataloader = get_dataloader(val_clean_dataset, config, shuffle=False)
+        val_corrupt_dataloader = get_dataloader(val_corrupt_dataset, config, shuffle=False)
+        test_dataloader = get_dataloader(test_dataset, config, shuffle=False)
+
+        # Return val_dataloader as a dict for corrupted-sinusoids
+        val_dataloader = {
+            "clean": val_clean_dataloader,
+            "corrupt": val_corrupt_dataloader,
+        }
+
+        return train_dataloader, val_dataloader, test_dataloader, extras
 
     else:
         raise ValueError(f"Unknown dataset {config.dataset}")

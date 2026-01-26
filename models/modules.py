@@ -2,7 +2,12 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn import MultiheadAttention
-from transformers import RobertaModel, RobertaTokenizer
+
+try:
+    from transformers import RobertaModel, RobertaTokenizer
+except ImportError:
+    RobertaModel = None
+    RobertaTokenizer = None
 
 
 class MLP(nn.Module):
@@ -78,6 +83,12 @@ class XYEncoder(nn.Module):
 class RoBERTa(nn.Module):
     def __init__(self, config):
         super(RoBERTa, self).__init__()
+
+        if RobertaModel is None or RobertaTokenizer is None:
+            raise ImportError(
+                "transformers library is required for RoBERTa encoder. "
+                "Install with: pip install transformers"
+            )
 
         self.dim_model = 768
         self.llm = RobertaModel.from_pretrained("roberta-base")
@@ -216,6 +227,7 @@ class LatentEncoder(nn.Module):
 
         self.knowledge_dim = config.knowledge_dim
         self.knowledge_dropout = config.knowledge_dropout
+        self.use_credibility = getattr(config, "use_credibility", False)
 
         if config.knowledge_merge == "sum":
             input_dim = config.hidden_dim
@@ -241,6 +253,15 @@ class LatentEncoder(nn.Module):
         else:
             self.knowledge_encoder = None
 
+        # Credibility gating network
+        if config.use_knowledge and self.use_credibility:
+            self.credibility_head = MLP(
+                input_size=config.hidden_dim + config.knowledge_dim,
+                hidden_size=config.hidden_dim,
+                num_hidden=1,
+                output_size=1,
+            )
+
         if config.latent_encoder_num_hidden > 0:
             self.encoder = MLP(
                 input_size=input_dim,
@@ -251,6 +272,7 @@ class LatentEncoder(nn.Module):
         else:
             self.encoder = nn.Linear(input_dim, 2 * config.hidden_dim)
         self.config = config
+        self.last_rho = None
 
     def forward(self, R, knowledge, n):
         """
@@ -259,9 +281,27 @@ class LatentEncoder(nn.Module):
         drop_knowledge = torch.rand(1) < self.knowledge_dropout
         if drop_knowledge or knowledge is None:
             k = torch.zeros((R.shape[0], 1, self.knowledge_dim)).to(R.device)
-
+            knowledge_available = False
         else:
             k = self.knowledge_encoder(knowledge)
+            knowledge_available = True
+
+        # Compute credibility gate rho
+        if self.use_credibility:
+            if knowledge_available:
+                # Compute rho from context representation R and knowledge k
+                rho_input = torch.cat([R, k], dim=-1)  # [B, 1, hidden_dim + knowledge_dim]
+                rho = torch.sigmoid(self.credibility_head(rho_input))  # [B, 1, 1]
+                # Gate the knowledge
+                k = rho * k
+            else:
+                # When knowledge is dropped or None, rho is zero
+                rho = torch.zeros((R.shape[0], 1, 1)).to(R.device)
+            self.last_rho = rho
+        else:
+            # When credibility is disabled, rho is one (full knowledge)
+            rho = torch.ones((R.shape[0], 1, 1)).to(R.device)
+            self.last_rho = rho
 
         if self.config.knowledge_merge == "sum":
             encoder_input = F.relu(R + k)
@@ -270,14 +310,17 @@ class LatentEncoder(nn.Module):
             encoder_input = torch.cat([R, k], dim=-1)
 
         elif self.config.knowledge_merge == "mlp":
-            if knowledge is not None and not drop_knowledge:
+            if knowledge_available:
                 encoder_input = self.knowledge_merger(torch.cat([R, k], dim=-1))
             else:
                 encoder_input = F.relu(R)
 
         q_z_stats = self.encoder(encoder_input)
 
-        return q_z_stats
+        if self.use_credibility:
+            return (q_z_stats, rho)
+        else:
+            return q_z_stats
 
     def get_knowledge_embedding(self, knowledge):
         return self.knowledge_encoder(knowledge).unsqueeze(1)

@@ -7,6 +7,99 @@ from datasets import load_from_disk
 ROOT = "data/"
 
 
+class CorruptedSinusoids(Dataset):
+    """
+    Synthetic sinusoids dataset with potentially corrupted knowledge.
+
+    DGP:
+    - a ~ Uniform[-1, 1]
+    - b_true ~ Uniform[0, 6]
+    - c ~ Uniform[-1, 1]
+    - x ~ Uniform[x_min, x_max], shape [T, 1]
+    - y = a*x + sin(b_true*x) + c + Normal(0, noise_std)
+
+    Knowledge corruption:
+    - With prob (1 - p_corrupt): b_obs = b_true
+    - With prob p_corrupt: b_obs ~ Uniform[0, 6] (independent)
+    """
+
+    def __init__(
+        self,
+        split,
+        num_targets,
+        noise_std,
+        p_corrupt,
+        seed,
+        size,
+        x_min=-5.0,
+        x_max=5.0,
+    ):
+        self.split = split
+        self.num_targets = num_targets
+        self.noise_std = noise_std
+        self.p_corrupt = p_corrupt
+        self.size = size
+        self.x_min = x_min
+        self.x_max = x_max
+
+        # Set seed for reproducibility (different seeds for different splits)
+        split_offset = {"train": 0, "val": 1, "test": 2, "val_clean": 3, "val_corrupt": 4}
+        self.rng = np.random.RandomState(seed + split_offset.get(split, 0))
+
+        # Pre-generate all data
+        self._generate_data()
+
+        # Dataset attributes
+        self.knowledge_input_dim = 1
+        self.input_dim = 1
+        self.output_dim = 1
+        self.dim_x = 1
+        self.dim_y = 1
+
+    def _generate_data(self):
+        """Pre-generate all curves and their knowledge."""
+        self.data = []
+        for _ in range(self.size):
+            # Sample true parameters
+            a = self.rng.uniform(-1, 1)
+            b_true = self.rng.uniform(0, 6)
+            c = self.rng.uniform(-1, 1)
+
+            # Generate x uniformly
+            x = np.linspace(self.x_min, self.x_max, self.num_targets)
+
+            # Generate y with noise
+            y = a * x + np.sin(b_true * x) + c
+            y = y + self.rng.normal(0, self.noise_std, size=y.shape)
+
+            # Corrupt knowledge with probability p_corrupt
+            if self.rng.rand() < self.p_corrupt:
+                b_obs = self.rng.uniform(0, 6)  # Independent sample
+            else:
+                b_obs = b_true
+
+            self.data.append({
+                "x": x,
+                "y": y,
+                "a": a,
+                "b_true": b_true,
+                "b_obs": b_obs,
+                "c": c,
+            })
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, idx):
+        item = self.data[idx]
+        x = torch.tensor(item["x"], dtype=torch.float32).unsqueeze(-1)  # [T, 1]
+        y = torch.tensor(item["y"], dtype=torch.float32).unsqueeze(-1)  # [T, 1]
+        # Knowledge is b_obs
+        knowledge = torch.tensor([item["b_obs"]], dtype=torch.float32).unsqueeze(0)  # [1, 1]
+
+        return x, y, knowledge, idx
+
+
 class SetKnowledgeTrendingSinusoids(Dataset):
     def __init__(
         self,
