@@ -1,6 +1,7 @@
 import argparse
 import toml
-
+import torch
+torch.cuda.empty_cache()
 
 class Config:
     def __init__(self, **entries):
@@ -238,6 +239,12 @@ def main():
         help="Enable credibility gating mechanism",
         default=False,
     )
+    parser.add_argument(
+        "--reuse-rho-from-context",
+        action="store_true",
+        help="Reuse rho computed from context for posterior (avoids target evidence leakage)",
+        default=False,
+    )
 
     # Corrupted sinusoids dataset parameters
     parser.add_argument(
@@ -262,7 +269,7 @@ def main():
         "--train-size",
         type=int,
         help="Size of training dataset for corrupted sinusoids",
-        default=10000,
+        default=1000,
     )
     parser.add_argument(
         "--val-size",

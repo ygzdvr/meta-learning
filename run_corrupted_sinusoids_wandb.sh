@@ -11,18 +11,18 @@ COMMON_ARGS="--dataset corrupted-sinusoids \
     --test-num-z-samples 32 \
     --lr 1e-3 \
     --beta 1 \
-    --num-epochs 1000 \
+    --num-epochs 200 \
     --noise 0.2 \
     --min-num-context 0 \
     --max-num-context 10 \
     --text-encoder set \
     --knowledge-merge sum \
     --knowledge-dim 128 \
-    --train-size 10000 \
+    --train-size 5000 \
     --val-size 2000 \
-    --knowledge-dropout 0.0"
+    --knowledge-dropout 0.3"
 
-PROJECT_NAME="corrupted-sinusoids-experiments"
+PROJECT_NAME="corrupted-sinusoids-experiments-second-attempt"
 
 # Experiment 1: NP clean-only (p_corrupt_train=0.0)
 echo "Running Experiment 1: NP clean-only"

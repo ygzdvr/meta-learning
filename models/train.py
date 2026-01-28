@@ -20,6 +20,7 @@ class Trainer:
     def __init__(self, config, save_dir, load_path=None, last_save_it=0):
         self.config = config
         self.last_save_it = last_save_it
+        self.global_step = 0  # Track global step for wandb logging
 
         self.device = config.device
         self.train_dataloader, self.val_dataloader, _, extras = setup_dataloaders(
@@ -33,7 +34,16 @@ class Trainer:
 
         self.model = INP(config)
         self.model.to(self.device)
-        self.optimizer = torch.optim.Adam(self.model.parameters(), lr=config.lr)
+        self.optimizer = torch.optim.Adam(
+            self.model.parameters(), lr=config.lr, weight_decay=1e-5
+        )
+        self.scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
+            self.optimizer, T_max=config.num_epochs * len(self.train_dataloader)
+        )
+
+        # Early stopping
+        self.patience = 10  # Stop if no improvement for 10 evals
+        self.patience_counter = 0
 
         self.loss_func = ELBOLoss(beta=config.beta)
         if load_path is not None:
@@ -128,20 +138,25 @@ class Trainer:
                 negative_ll = results["negative_ll"]
                 loss.backward()
                 self.optimizer.step()
-                wandb.log({"train_loss": loss})
-                wandb.log({"train_negative_ll": negative_ll})
-                wandb.log({"train_kl": kl})
+                self.scheduler.step()
+                self.global_step += 1
+                wandb.log({
+                    "train_loss": loss,
+                    "train_negative_ll": negative_ll,
+                    "train_kl": kl,
+                }, step=self.global_step)
 
                 if it % EVAL_ITER == 0 and it > 0:
                     losses, val_loss = self.eval()
                     mean_eval_loss = np.mean(list(losses.values()))
-                    wandb.log({"mean_eval_loss": mean_eval_loss})
-                    wandb.log({"eval_loss": val_loss})
+                    eval_log = {"mean_eval_loss": mean_eval_loss, "eval_loss": val_loss}
                     for k, v in losses.items():
-                        wandb.log({f"eval_loss_{k}": v})
+                        eval_log[f"eval_loss_{k}"] = v
+                    wandb.log(eval_log, step=self.global_step)
 
                     if val_loss < min_eval_loss and it > 1500:
                         min_eval_loss = val_loss
+                        self.patience_counter = 0  # Reset counter on improvement
                         torch.save(
                             self.model.state_dict(), f"{self.save_dir}/model_best.pt"
                         )
@@ -150,6 +165,11 @@ class Trainer:
                             f"{self.save_dir}/optim_best.pt",
                         )
                         print(f"Best model saved at iteration {self.last_save_it + it}")
+                    elif it > 1500:
+                        self.patience_counter += 1
+                        if self.patience_counter >= self.patience:
+                            print(f"Early stopping at iteration {it}")
+                            return min_eval_loss
 
                 it += 1
 
@@ -200,7 +220,8 @@ class Trainer:
         nll_dict = {n: [] for n in loss_num_context}
         kl_dict = {n: [] for n in loss_num_context}
         val_losses = []
-        rho_values = []
+        rho_ctx_values = []
+        rho_tgt_values = []
 
         with torch.no_grad():
             it = 0
@@ -214,12 +235,23 @@ class Trainer:
                     nll_dict[num_context].append(nll.to("cpu").item())
                     kl_dict[num_context].append(kl.to("cpu").item())
 
-                    # Collect rho values if credibility is enabled
-                    if self.model.last_rho is not None:
-                        rho_values.append(self.model.last_rho.detach().cpu())
+                    # Collect rho_ctx values (inference-time credibility)
+                    if self.model.last_rho_ctx is not None:
+                        rho_ctx_values.append(self.model.last_rho_ctx.detach().cpu())
 
+                # Run training-style forward to get rho_tgt
+                # Temporarily switch to train mode for posterior path, then restore
+                was_training = self.model.training
+                self.model.train()
                 val_results = self.run_batch_train(batch)
                 val_losses.append(val_results["loss"].to("cpu").item())
+
+                # Collect rho_tgt values (posterior-side credibility during training)
+                if self.model.last_rho_tgt is not None:
+                    rho_tgt_values.append(self.model.last_rho_tgt.detach().cpu())
+
+                # Restore original mode
+                self.model.train(was_training)
 
                 it += 1
                 if it > MAX_EVAL_IT:
@@ -232,20 +264,33 @@ class Trainer:
         val_loss = np.mean(val_losses)
         mean_nll = np.mean([np.mean(v) for v in nll_dict.values()])
 
-        # Log to wandb
+        # Build log dict and log once (less overhead)
         prefix = f"val/{split_name}/" if split_name else "val/"
+        log_dict = {}
 
         for n in loss_num_context:
-            wandb.log({f"{prefix}nll_ctx{n}": nll_by_context[n]})
-            wandb.log({f"{prefix}loss_ctx{n}": losses_by_context[n]})
-            wandb.log({f"{prefix}kl_ctx{n}": kl_by_context[n]})
+            log_dict[f"{prefix}nll_ctx{n}"] = nll_by_context[n]
+            log_dict[f"{prefix}loss_ctx{n}"] = losses_by_context[n]
+            log_dict[f"{prefix}kl_ctx{n}"] = kl_by_context[n]
 
-        # Log credibility metrics if available
-        if rho_values:
-            all_rho = torch.cat(rho_values, dim=0).flatten().numpy()
-            wandb.log({f"{prefix}rho_mean": np.mean(all_rho)})
-            wandb.log({f"{prefix}rho_std": np.std(all_rho)})
-            wandb.log({f"{prefix}rho_hist": wandb.Histogram(all_rho)})
+        # Log credibility metrics separately for context (prior) and target (posterior)
+        if rho_ctx_values:
+            all_rho_ctx = torch.cat(rho_ctx_values, dim=0).detach().cpu().flatten().numpy()
+            log_dict[f"{prefix}rho_ctx_mean"] = float(np.mean(all_rho_ctx))
+            log_dict[f"{prefix}rho_ctx_std"] = float(np.std(all_rho_ctx))
+
+        if rho_tgt_values:
+            all_rho_tgt = torch.cat(rho_tgt_values, dim=0).detach().cpu().flatten().numpy()
+            log_dict[f"{prefix}rho_tgt_mean"] = float(np.mean(all_rho_tgt))
+            log_dict[f"{prefix}rho_tgt_std"] = float(np.std(all_rho_tgt))
+
+        wandb.log(log_dict, step=self.global_step)
+
+        # Log histograms separately (wandb.Histogram objects)
+        if rho_ctx_values:
+            wandb.log({f"{prefix}rho_ctx_hist": wandb.Histogram(all_rho_ctx)}, step=self.global_step)
+        if rho_tgt_values:
+            wandb.log({f"{prefix}rho_tgt_hist": wandb.Histogram(all_rho_tgt)}, step=self.global_step)
 
         return {
             "losses_by_context": losses_by_context,

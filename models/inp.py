@@ -20,7 +20,10 @@ class INP(nn.Module):
         self.x_encoder = XEncoder(config)
         self.train_num_z_samples = config.train_num_z_samples
         self.test_num_z_samples = config.test_num_z_samples
-        self.last_rho = None
+        self.reuse_rho_from_context = getattr(config, "reuse_rho_from_context", False)
+        # Separate rho tracking for context (prior) and target (posterior)
+        self.last_rho_ctx = None
+        self.last_rho_tgt = None
 
     def forward(self, x_context, y_context, x_target, y_target, knowledge=None):
         x_context = self.x_encoder(x_context)  # [bs, num_context, x_transf_dim]
@@ -57,14 +60,21 @@ class INP(nn.Module):
         Sample latent variable z given the global representation
         (and during training given the target)
         """
-        q_zCc = self.infer_latent_dist(R, knowledge, x_context.shape[1])
+        q_zCc, rho_ctx = self.infer_latent_dist(R, knowledge, x_context.shape[1])
+        self.last_rho_ctx = rho_ctx
 
         if y_target is not None and self.training:
             R_from_target = self.encode_globally(x_target, y_target, x_target)
-            q_zCct = self.infer_latent_dist(R_from_target, knowledge, x_target.shape[1])
+            # Optionally reuse rho from context to avoid posterior using target evidence
+            forced_rho = rho_ctx if self.reuse_rho_from_context else None
+            q_zCct, rho_tgt = self.infer_latent_dist(
+                R_from_target, knowledge, x_target.shape[1], forced_rho=forced_rho
+            )
+            self.last_rho_tgt = rho_tgt
             sampling_dist = q_zCct
         else:
             q_zCct = None
+            self.last_rho_tgt = None
             sampling_dist = q_zCc
 
         if self.training:
@@ -74,21 +84,30 @@ class INP(nn.Module):
         # z_samples.shape = [n_z_samples, bs, 1, z_dim]
         return z_samples, q_zCc, q_zCct
 
-    def infer_latent_dist(self, R, knowledge, n):
+    def infer_latent_dist(self, R, knowledge, n, forced_rho=None):
         """
-        Infer the latent distribution given the global representation
+        Infer the latent distribution given the global representation.
+
+        Args:
+            R: global representation from encoder
+            knowledge: external knowledge input
+            n: number of context points
+            forced_rho: if provided, use this rho instead of computing (for reuse_rho_from_context)
+
+        Returns:
+            q_z: the latent distribution
+            rho: the credibility gate value (or None if not using credibility)
         """
-        out = self.latent_encoder(R, knowledge, n)
+        out = self.latent_encoder(R, knowledge, n, forced_rho=forced_rho)
         if isinstance(out, tuple):
             q_z_stats, rho = out
-            self.last_rho = rho
         else:
             q_z_stats = out
-            self.last_rho = None
+            rho = None
         q_z_loc, q_z_scale = q_z_stats.split(self.config.hidden_dim, dim=-1)
         q_z_scale = 0.01 + 0.99 * F.softplus(q_z_scale)
-        q_zCc = MultivariateNormalDiag(q_z_loc, q_z_scale)
-        return q_zCc
+        q_z = MultivariateNormalDiag(q_z_loc, q_z_scale)
+        return q_z, rho
 
     def target_dependent_representation(self, R, x_target, z_samples):
         """

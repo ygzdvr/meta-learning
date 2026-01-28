@@ -261,6 +261,9 @@ class LatentEncoder(nn.Module):
                 num_hidden=1,
                 output_size=1,
             )
+            # Learnable parameters for disagreement-based credibility
+            self.credibility_bias = nn.Parameter(torch.tensor(0.0))
+            self.disagreement_scale = nn.Parameter(torch.tensor(1.0))
 
         if config.latent_encoder_num_hidden > 0:
             self.encoder = MLP(
@@ -274,11 +277,19 @@ class LatentEncoder(nn.Module):
         self.config = config
         self.last_rho = None
 
-    def forward(self, R, knowledge, n):
+    def forward(self, R, knowledge, n, forced_rho=None):
         """
-        Infer the latent distribution given the global representation
+        Infer the latent distribution given the global representation.
+
+        Args:
+            R: context representation [B, 1, hidden_dim]
+            knowledge: raw knowledge input
+            n: number of context points (used for context-aware credibility scaling)
+            forced_rho: if provided, skip credibility computation and use this value
         """
-        drop_knowledge = torch.rand(1) < self.knowledge_dropout
+        # Handle knowledge dropout (only during training)
+        drop_knowledge = torch.rand(1) < self.knowledge_dropout if self.training else False
+
         if drop_knowledge or knowledge is None:
             k = torch.zeros((R.shape[0], 1, self.knowledge_dim)).to(R.device)
             knowledge_available = False
@@ -286,32 +297,36 @@ class LatentEncoder(nn.Module):
             k = self.knowledge_encoder(knowledge)
             knowledge_available = True
 
-        # Compute credibility gate rho
-        if self.use_credibility:
-            if knowledge_available:
-                # Compute rho from context representation R and knowledge k
-                rho_input = torch.cat([R, k], dim=-1)  # [B, 1, hidden_dim + knowledge_dim]
-                rho = torch.sigmoid(self.credibility_head(rho_input))  # [B, 1, 1]
-                # Gate the knowledge
-                k = rho * k
-            else:
-                # When knowledge is dropped or None, rho is zero
-                rho = torch.zeros((R.shape[0], 1, 1)).to(R.device)
+        # Compute credibility gate
+        if forced_rho is not None:
+            # Reuse provided rho (e.g., from context call during training)
+            # Ensure device/shape compatibility
+            rho = forced_rho.to(R.device)
+            if rho.dim() == 2:
+                rho = rho.unsqueeze(-1)
+            k_gated = rho * k
+            self.last_rho = rho
+        elif self.use_credibility and knowledge_available:
+            rho = self._compute_credibility(R, k, n)
+            k_gated = rho * k
+            self.last_rho = rho
+        elif self.use_credibility and not knowledge_available:
+            rho = torch.zeros((R.shape[0], 1, 1)).to(R.device)
+            k_gated = k  # Already zeros
             self.last_rho = rho
         else:
-            # When credibility is disabled, rho is one (full knowledge)
             rho = torch.ones((R.shape[0], 1, 1)).to(R.device)
+            k_gated = k
             self.last_rho = rho
 
+        # Merge knowledge with context representation
         if self.config.knowledge_merge == "sum":
-            encoder_input = F.relu(R + k)
-
+            encoder_input = F.relu(R + k_gated)
         elif self.config.knowledge_merge == "concat":
-            encoder_input = torch.cat([R, k], dim=-1)
-
+            encoder_input = torch.cat([R, k_gated], dim=-1)
         elif self.config.knowledge_merge == "mlp":
             if knowledge_available:
-                encoder_input = self.knowledge_merger(torch.cat([R, k], dim=-1))
+                encoder_input = self.knowledge_merger(torch.cat([R, k_gated], dim=-1))
             else:
                 encoder_input = F.relu(R)
 
@@ -321,6 +336,81 @@ class LatentEncoder(nn.Module):
             return (q_z_stats, rho)
         else:
             return q_z_stats
+
+    def _compute_credibility(self, R, k, n):
+        """
+        Compute credibility using combined prediction-based and context-scaled approach.
+
+        Args:
+            R: context representation [B, 1, hidden_dim]
+            k: knowledge embedding [B, 1, knowledge_dim]
+            n: number of context points
+
+        Returns:
+            rho: credibility gate [B, 1, 1] in range [0, 1]
+        """
+        device = R.device
+
+        # === Part 1: Prediction-based credibility ===
+        # Compare latent distributions with vs without knowledge
+
+        # Compute encoder input WITHOUT knowledge
+        if self.config.knowledge_merge == "sum":
+            input_no_k = F.relu(R)  # Just R, no knowledge
+        elif self.config.knowledge_merge == "concat":
+            k_zeros = torch.zeros_like(k)
+            input_no_k = torch.cat([R, k_zeros], dim=-1)
+        else:  # mlp
+            input_no_k = F.relu(R)
+
+        # Compute encoder input WITH knowledge (full, ungated)
+        if self.config.knowledge_merge == "sum":
+            input_with_k = F.relu(R + k)
+        elif self.config.knowledge_merge == "concat":
+            input_with_k = torch.cat([R, k], dim=-1)
+        else:  # mlp
+            input_with_k = self.knowledge_merger(torch.cat([R, k], dim=-1))
+
+        # Get latent stats for both
+        z_stats_no_k = self.encoder(input_no_k)
+        z_stats_with_k = self.encoder(input_with_k)
+
+        # Extract means (first half of output)
+        mu_no_k = z_stats_no_k[..., :self.config.hidden_dim]
+        mu_with_k = z_stats_with_k[..., :self.config.hidden_dim]
+
+        # Compute disagreement (MSE between predictions)
+        disagreement = torch.mean((mu_no_k - mu_with_k) ** 2, dim=-1, keepdim=True)
+
+        # Convert disagreement to credibility
+        # High disagreement = knowledge changes prediction a lot
+        # If context is reliable and knowledge disagrees, low credibility
+        rho_pred = torch.sigmoid(
+            -self.disagreement_scale * disagreement + self.credibility_bias
+        )
+
+        # === Part 2: Context-scaled credibility ===
+        # With more context, we can better assess if knowledge is reliable
+        # With less context, be more uncertain (pull toward 0.5)
+
+        # Context weight: sigmoid centered around n=5
+        # n=0 -> ~0.27, n=5 -> 0.5, n=10 -> ~0.73
+        context_weight = torch.sigmoid(torch.tensor((n - 5.0) / 3.0, device=device))
+
+        # Also use the network's assessment
+        rho_input = torch.cat([R, k], dim=-1)
+        rho_network = torch.sigmoid(self.credibility_head(rho_input))
+
+        # === Combine both signals ===
+        # Blend prediction-based and network-based credibility
+        # Weight by context: more context -> trust prediction-based more
+        rho_combined = context_weight * rho_pred + (1 - context_weight) * rho_network
+
+        # Final context scaling: with very little context, pull toward 0.5 (uncertain)
+        uncertainty_weight = torch.sigmoid(torch.tensor((n - 2.0) / 2.0, device=device))
+        rho_final = uncertainty_weight * rho_combined + (1 - uncertainty_weight) * 0.5
+
+        return rho_final
 
     def get_knowledge_embedding(self, knowledge):
         return self.knowledge_encoder(knowledge).unsqueeze(1)
